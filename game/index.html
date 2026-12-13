@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PoliSim-DBE — Big Cycle Governance Simulator</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23292524'/%3E%3Cpath d='M12 50h40v5H12zm5-22h30v5H17zm3-12h24v5H20zm-5-5 17-8 17 8v3H15zm4 8h4v14h-4zm12 0h4v14h-4zm12 0h4v14h-4z' fill='%23fbbf24'/%3E%3C/svg%3E">
+<!-- v0.6: all libraries vendored locally — the game is fully self-contained and
+     works offline / on any browser, including accelerated mobile modes where CDNs
+     are blocked (that was the "fails to load everywhere" bug). -->
+<link rel="stylesheet" href="css/tailwind.css">
+<script src="js/vendor/chart.umd.min.js"></script>
+<script>
+  // Boot guard: if a core library failed to load, say so visibly instead of
+  // dying silently mid-render.
+  window.addEventListener('DOMContentLoaded', function () {
+    if (!window.Chart) {
+      var d = document.createElement('div');
+      d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;background:#b91c1c;color:#fff;padding:10px 14px;font:14px/1.4 system-ui';
+      d.textContent = '⚠ Chart library failed to load (js/vendor/chart.umd.min.js missing?). Charts are disabled but the game still runs.';
+      document.body.appendChild(d);
+    }
+  });
+</script>
+<script>
+  /* E21 theme boot: apply stored/system theme before first paint.
+     Runs synchronously in <head>; safe under file:// and privacy mode. */
+  (function () {
+    var html = document.documentElement;
+    var body = document.body;
+    function storage() {
+      try { if (window.localStorage) return window.localStorage; } catch (e) {}
+      try { if (typeof localStorage !== 'undefined' && localStorage) return localStorage; } catch (e) {}
+      return null;
+    }
+    var ls = storage();
+    var theme = null;
+    // 1) try per-profile stored theme
+    try {
+      if (ls) {
+        var profiles = JSON.parse(ls.getItem('polisim_profiles') || '{}');
+        var current = ls.getItem('polisim_current_profile');
+        if (current && profiles[current] && profiles[current].settings) {
+          theme = profiles[current].settings.theme;
+        }
+      }
+    } catch (e) {}
+    // 2) guest fallback
+    if (!theme) {
+      try { if (ls) theme = ls.getItem('polisim_guest_theme'); } catch (e) {}
+    }
+    theme = theme || 'system';
+    if (theme === 'system') {
+      try {
+        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          html.setAttribute('data-theme', 'dark');
+        } else {
+          html.removeAttribute('data-theme');
+        }
+      } catch (e) { html.removeAttribute('data-theme'); }
+    } else {
+      html.setAttribute('data-theme', theme);
+    }
+    // 3) reduced-motion early (before body exists we queue; after DOM ready we set class)
+    var motionReduced = false;
+    try {
+      if (ls) {
+        var profiles2 = JSON.parse(ls.getItem('polisim_profiles') || '{}');
+        var current2 = ls.getItem('polisim_current_profile');
+        if (current2 && profiles2[current2] && profiles2[current2].settings) {
+          motionReduced = !!profiles2[current2].settings.reduceMotion;
+        }
+      }
+    } catch (e) {}
+    if (!motionReduced) {
+      try {
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          motionReduced = true;
+        }
+      } catch (e) {}
+    }
+    if (motionReduced) {
+      if (body) body.classList.add('reduce-motion');
+      else document.addEventListener('DOMContentLoaded', function () {
+        if (document.body) document.body.classList.add('reduce-motion');
+      });
+    }
+  })();
+</script>
+<link rel="stylesheet" href="css/style.css">
+<link rel="stylesheet" href="css/vnext_ui.css">
+</head>
+<body class="bg-stone-100 text-stone-800 min-h-screen flex flex-col">
+
+<!-- ===================== HEADER ===================== -->
+<header class="bg-stone-800 text-stone-100 shadow-md sticky top-0 z-40">
+  <div class="hd-wrap max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2">
+    <div class="hd-titlewrap">
+      <h1 class="text-lg font-bold tracking-tight">PoliSim-DBE</h1>
+      <p class="hd-sub text-[11px] text-stone-400 -mt-0.5">Democracy-4-style governance × Dalio's Big Cycle</p>
+    </div>
+    <div class="hd-badges flex flex-wrap items-center gap-2 text-xs">
+      <span id="hd-clock" class="badge bg-stone-700">Q1 2008 · Turn 0</span>
+      <span id="hd-phase" class="badge bg-amber-700 cursor-help" data-tip="phase">The Top</span>
+      <span id="hd-legit" class="badge bg-stone-700 cursor-help" data-tip="legitimacy">Legitimacy 55</span>
+      <span id="hd-sent" class="badge bg-stone-700 cursor-help" data-tip="sentiment">Sentiment 42</span>
+      <span id="hd-pc" class="badge bg-teal-700 cursor-help" data-tip="pc">PC 100</span>
+      <span id="hd-funds" class="badge bg-teal-900 cursor-help" data-tip="funds">$100M</span>
+      <span id="hd-influ" class="badge bg-indigo-700 cursor-help hidden" data-tip="influence">Influence 10</span>
+      <span id="hd-scenario" class="badge bg-stone-600 hidden"></span>
+    </div>
+    <div class="hd-actions ml-auto flex items-center gap-2">
+      <!-- vNext: theme toggle -->
+      <button id="btn-theme" type="button" class="btn-ghost !text-[11px] !py-1 !px-2" title="Cycle theme: dark, light, system" aria-label="Cycle theme (dark, light, system)">🌓</button>
+      <!-- v0.6 (WS-B): profile bar mount point — rendered by js/profiles.js -->
+      <span id="profile-slot"></span>
+      <!-- WS-D: the pending-event badge is its own button (not nested in Next Quarter),
+           so clicking it opens the Event Center and can never swallow a Next Quarter click -->
+      <button id="ev-pending-badge" type="button" class="hidden text-[10px] bg-violet-600 hover:bg-violet-700 text-white rounded-full px-2 py-1 align-middle font-bold"></button>
+      <button id="btn-next" class="btn-primary">Next Quarter ▶</button>
+      <button id="btn-new" class="btn-ghost">New Game</button>
+    </div>
+  </div>
+  <div id="event-banner" class="hidden bg-amber-100 text-amber-900 text-xs px-4 py-2 border-t border-amber-300"></div>
+  <nav class="bg-stone-700">
+    <div class="max-w-7xl mx-auto px-4 flex gap-1 text-sm" id="tabs">
+      <button data-tab="dashboard" class="tab-btn tab-active"><span class="tab-full">Dashboard</span><span class="tab-short">Dash</span></button>
+      <button data-tab="acts" class="tab-btn"><span class="tab-full">Acts</span><span class="tab-short">Acts</span></button>
+      <button data-tab="budget" class="tab-btn"><span class="tab-full">Budget &amp; Tax</span><span class="tab-short">Budget</span></button>
+      <button data-tab="network" class="tab-btn"><span class="tab-full">Network &amp; Compass</span><span class="tab-short">Network</span></button>
+      <button data-tab="party" class="tab-btn"><span class="tab-full">Party</span><span class="tab-short">Party</span></button>
+      <button data-tab="report" class="tab-btn"><span class="tab-full">Report</span><span class="tab-short">Report</span></button>
+    </div>
+  </nav>
+</header>
+
+<main class="max-w-7xl mx-auto px-4 py-5 w-full flex-1">
+  <div id="toast" class="hidden fixed bottom-4 right-4 z-50 bg-stone-800 text-stone-100 text-sm px-4 py-2 rounded-lg shadow-lg"></div>
+
+  <!-- game-over overlay -->
+  <div id="overlay" class="hidden fixed inset-0 z-50 bg-stone-900/70 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl max-w-lg w-full p-6">
+      <h2 id="ov-title" class="text-xl font-bold mb-2">Game Over</h2>
+      <p id="ov-body" class="text-sm text-stone-600 mb-4"></p>
+      <div id="ov-stats" class="text-xs bg-stone-100 rounded-lg p-3 mb-4 font-mono whitespace-pre-wrap"></div>
+      <div class="flex gap-2 justify-end">
+        <button id="ov-report" class="btn-ghost border border-stone-300">View Report</button>
+        <button id="ov-new" class="btn-primary">Play Again</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- voter-bloc education modal; intentionally independent of the game-over overlay -->
+  <div id="bloc-modal" class="hidden fixed inset-0 z-50 bg-stone-900/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="bloc-modal-title">
+    <div class="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6">
+      <div class="flex items-start justify-between gap-4 mb-3">
+        <div>
+          <h2 id="bloc-modal-title" class="text-xl font-bold">Voter bloc</h2>
+          <p id="bloc-modal-weight" class="text-xs text-amber-700 font-semibold mt-1"></p>
+        </div>
+        <button id="bloc-modal-close" class="btn-ghost border border-stone-300" aria-label="Close voter information">Close</button>
+      </div>
+      <div id="bloc-modal-body" class="text-sm text-stone-700 space-y-3"></div>
+    </div>
+  </div>
+
+  <!-- glossary modal -->
+  <div id="tip-modal" class="hidden fixed inset-0 z-50 bg-stone-900/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="tip-title">
+    <div class="bg-white rounded-xl shadow-2xl max-w-md w-full p-6">
+      <div class="flex items-start justify-between mb-2">
+        <h2 id="tip-title" class="text-lg font-bold text-stone-800">…</h2>
+        <button id="tip-close" class="text-stone-400 hover:text-stone-700 text-lg leading-none" aria-label="Close education popup">✕</button>
+      </div>
+      <div id="tip-slide-label" class="text-[11px] uppercase tracking-wide text-amber-700 font-semibold mb-1"></div>
+      <p id="tip-body" class="text-sm text-stone-600 min-h-[4.5rem]"></p>
+      <div id="tip-sources" class="hidden mt-3 text-[11px] leading-5" aria-label="Sources and context"></div>
+      <div class="flex items-center justify-between mt-4">
+        <button id="tip-prev" class="btn-ghost border border-stone-300 !px-3 !py-1 text-xs">← Prev</button>
+        <div id="tip-dots" class="flex gap-1.5"></div>
+        <button id="tip-next" class="btn-ghost border border-stone-300 !px-3 !py-1 text-xs">Next →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- scenario picker modal -->
+  <div id="scenario-modal" class="hidden fixed inset-0 z-50 bg-stone-900/70 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl max-w-2xl w-full p-6">
+      <!-- WS-C: step 1 = scenario, step 2 = game mode -->
+      <div id="scenario-step">
+        <h2 class="text-xl font-bold mb-1">Choose your crisis</h2>
+        <p class="text-xs text-stone-500 mb-4">Each scenario opens at a different moment in the Big Cycle with its own starting balance of power.</p>
+        <div class="grid md:grid-cols-2 gap-3" id="scenario-cards"></div>
+      </div>
+      <div id="mode-step" class="hidden">
+        <div class="flex items-center justify-between mb-1">
+          <h2 class="text-xl font-bold">Choose your mode</h2>
+          <button id="mode-back" class="btn-ghost border border-stone-300 !text-xs">← Scenarios</button>
+        </div>
+        <p class="text-xs text-stone-500 mb-4" id="mode-sub"></p>
+        <div class="grid md:grid-cols-3 gap-3" id="mode-cards"></div>
+      </div>
+      <div class="flex justify-end mt-4">
+        <button id="scenario-cancel" class="btn-ghost border border-stone-300 hidden">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== WORLD EVENT POPUP (v0.5) ===================== -->
+  <div id="event-modal" class="hidden fixed inset-0 z-50 bg-stone-900/70 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl max-w-lg w-full p-6" role="dialog" aria-modal="true">
+      <div class="flex items-start justify-between mb-1">
+        <span id="event-kicker" class="text-[11px] font-bold uppercase tracking-widest text-violet-700">🌎 World event</span>
+        <span id="event-urgency" class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full"></span>
+      </div>
+      <h2 id="event-title" class="text-xl font-bold mb-1"></h2>
+      <p id="event-context" class="text-[13px] text-stone-600 leading-snug mb-2"></p>
+      <div id="event-blocs" class="flex flex-wrap gap-1 mb-3"></div>
+      <div id="event-options" class="border border-stone-200 rounded-lg divide-y divide-stone-200 mb-3"></div>
+      <p id="event-response-note" class="text-[11px] text-stone-500 mb-3">⏳ Respond before the next turn — silence costs you with the people watching this.</p>
+      <div class="flex items-center justify-between">
+        <button id="event-later" class="btn-ghost border border-stone-300 text-xs">Respond later</button>
+        <span id="event-queue" class="text-[11px] text-stone-400"></span>
+      </div>
+      <div id="event-provenance" class="hidden mt-3 pt-3 border-t border-stone-200 text-[11px] font-semibold"></div>
+      <div id="event-sources" class="hidden mt-2 text-[11px] text-stone-500"></div>
+      <div id="event-actual" class="hidden mt-3 pt-3 border-t border-stone-200 text-[11px] text-stone-500 italic"></div>
+    </div>
+  </div>
+
+  <!-- ===================== EVENT CENTER QUEUE (WS-D) =====================
+       Compact fixed stack, bottom-right. pointer-events: none on the panel,
+       auto on the cards/chip — it can never swallow clicks outside itself. -->
+  <div id="event-queue-panel" class="hidden" role="region" aria-label="Pending world events">
+    <div id="ev-queue-cards"></div>
+    <button id="ev-queue-chip" type="button" aria-expanded="false" aria-controls="ev-queue-cards"></button>
+  </div>
+
+  <!-- ===================== ACT STUDIO MODAL (v0.5, WS5) ===================== -->
+  <div id="studio-modal" class="hidden fixed inset-0 z-50 bg-stone-900/70 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl max-w-3xl w-full p-6 max-h-[90vh] overflow-y-auto" role="dialog" aria-modal="true">
+      <div class="flex items-start justify-between mb-1">
+        <span class="text-[11px] font-bold uppercase tracking-widest text-teal-700">🛠️ Act Studio</span>
+        <button id="studio-close" class="text-stone-400 hover:text-stone-700 text-lg leading-none">✕</button>
+      </div>
+      <h2 class="text-xl font-bold mb-1">Create your own Act <span class="tip-dot cursor-help" data-tip="mech_studio"></span></h2>
+      <p id="studio-step-label" class="text-[11px] text-stone-400 mb-3">Step 1 of 3 — Source</p>
+
+      <!-- step 1: source -->
+      <div id="studio-step-1">
+        <div id="studio-drop" class="border-2 border-dashed border-stone-300 rounded-lg p-5 text-center text-xs text-stone-500 mb-3 cursor-pointer hover:border-teal-600">
+          📄 Drop a <b>.txt / .md / .csv</b> source document here — or click to choose one
+          <input type="file" id="studio-file" accept=".txt,.md,.csv" class="hidden">
+        </div>
+        <textarea id="studio-paste" rows="4" class="w-full text-xs border border-stone-300 rounded-lg p-2 mb-1" placeholder="…or paste source text here (article, report excerpt, bill summary). A keyword heuristic will pre-fill the form — it is NOT an AI analysis; you calibrate every number."></textarea>
+        <div class="flex justify-end mb-4">
+          <button id="studio-analyze" class="btn-ghost border border-stone-300 !text-xs">Analyze text → pre-fill the form</button>
+        </div>
+        <h3 class="card-title-sm mb-2">…or start from a pre-analyzed template</h3>
+        <div id="studio-templates" class="grid md:grid-cols-2 gap-2 mb-3"></div>
+        <h3 class="card-title-sm mb-2">…or start from an existing Act</h3>
+        <div class="border border-stone-200 rounded-lg p-2.5 bg-stone-50">
+          <label class="text-[11px] font-semibold text-stone-500" for="studio-actpick">Start from an existing Act — every built-in Act is available as a calibratable template</label>
+          <select id="studio-actpick" class="w-full text-xs border border-stone-300 rounded px-2 py-1.5 bg-white mt-1">
+            <option value="">— pick any built-in Act to use as your template… —</option>
+          </select>
+          <details id="studio-actev-wrap" class="hidden mt-1.5">
+            <summary class="text-[11px] font-semibold text-teal-700 cursor-pointer">📖 Read the Evidence</summary>
+            <p id="studio-actev" class="text-[11px] text-stone-500 leading-snug mt-1 whitespace-pre-line"></p>
+          </details>
+          <div class="flex justify-end mt-2">
+            <button id="studio-actuse" class="btn-ghost border border-teal-600 !text-teal-700 !text-xs hidden">Use this Act as my template →</button>
+          </div>
+        </div>
+        <!-- vNext: JSON mod packs (Democracy 4-style content packs, validated by the same rules as Act Studio) -->
+        <div class="border border-stone-200 rounded-lg p-2.5 bg-stone-50 mt-3">
+          <label class="text-[11px] font-semibold text-stone-500" for="mod-pack-file">…or load a mod pack (JSON) — a whole content pack of Acts with evidence labels &amp; compass deltas, validated by the same caps as the Act Studio</label>
+          <input type="file" id="mod-pack-file" accept=".json" class="w-full text-xs mt-1">
+          <p id="mod-pack-status" class="text-[11px] text-stone-500 mt-1">No pack loaded. See <code>mods/example-pack.json</code> for the schema.</p>
+        </div>
+      </div>
+
+      <!-- step 2: calibrate -->
+      <div id="studio-step-2" class="hidden">
+        <div class="grid md:grid-cols-2 gap-3 mb-2">
+          <div>
+            <label class="text-[11px] font-semibold text-stone-500" for="studio-name">Act name</label>
+            <input id="studio-name" type="text" class="w-full text-xs border border-stone-300 rounded px-2 py-1.5" placeholder="e.g. Data Dividend Act">
+          </div>
+          <div>
+            <label class="text-[11px] font-semibold text-stone-500" for="studio-cat">Category (Acts-rail shelf)</label>
+            <select id="studio-cat" class="w-full text-xs border border-stone-300 rounded px-2 py-1.5 bg-stone-50"></select>
+          </div>
+        </div>
+        <label class="text-[11px] font-semibold text-stone-500" for="studio-desc">Description</label>
+        <textarea id="studio-desc" rows="2" class="w-full text-xs border border-stone-300 rounded-lg p-2 mb-2" placeholder="What does this Act actually do?"></textarea>
+        <p id="studio-note" class="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-2 hidden"></p>
+        <div class="flex items-center gap-2 mb-2">
+          <span class="text-[11px] font-semibold text-stone-500">Preset:</span>
+          <button id="studio-preset-mod" class="btn-ghost border border-stone-300 !text-[11px] !py-0.5 !px-2">Moderate ×0.6</button>
+          <button id="studio-preset-amb" class="btn-ghost border border-stone-300 !text-[11px] !py-0.5 !px-2">Ambitious ×1.2</button>
+          <span class="text-[10px] text-stone-400">(scales every slider; the registered Act always offers BOTH options)</span>
+        </div>
+        <div id="studio-sliders" class="space-y-1 mb-2 max-h-[38vh] overflow-y-auto pr-2"></div>
+        <div id="studio-readout" class="text-[11px] bg-teal-50 border border-teal-200 rounded-lg px-3 py-2 text-teal-900"></div>
+      </div>
+
+      <!-- step 3: enact -->
+      <div id="studio-step-3" class="hidden">
+        <div id="studio-summary" class="text-xs text-stone-700 space-y-2 mb-3"></div>
+        <div class="flex flex-wrap gap-2">
+          <button id="studio-download" class="btn-ghost border border-stone-300 !text-xs">⬇ Download def as JSON</button>
+          <button id="studio-load" class="btn-ghost border border-stone-300 !text-xs">⬆ Load def JSON</button>
+          <input type="file" id="studio-load-file" accept=".json" class="hidden">
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between mt-4 pt-3 border-t border-stone-200">
+        <button id="studio-back" class="btn-ghost border border-stone-300 text-xs hidden">← Back</button>
+        <span class="flex-1"></span>
+        <button id="studio-next" class="btn-primary !text-xs">Next →</button>
+        <button id="studio-register" class="btn-primary !text-xs hidden">🏛️ Register Act</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== DASHBOARD ===================== -->
+  <section id="tab-dashboard" class="tab-pane">
+    <!-- WS-D: one-line pending-event notice (dashboard only; the full modal never auto-opens) -->
+    <div id="ev-dash-banner" class="hidden mb-4 flex items-center gap-2 bg-violet-50 border border-violet-300 text-violet-900 rounded-lg px-3 py-2 text-xs">
+      <span id="ev-dash-banner-text" class="flex-1 leading-snug"></span>
+      <button id="ev-dash-respond" type="button" class="font-bold underline shrink-0 hover:text-violet-700">Respond now</button>
+      <button id="ev-dash-dismiss" type="button" aria-label="Dismiss event notice" class="shrink-0 text-violet-400 hover:text-violet-700 px-1">✕</button>
+    </div>
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5" id="stat-cards"></div>
+
+    <!-- WS-C: opposition race bar (challenge mode only; hidden in govern) -->
+    <div class="card mb-5 hidden" id="race-card">
+      <h2 class="card-title">🏁 Opposition race <span class="tip-dot cursor-help" data-tip="mech_challenge"></span> <span id="race-gap" class="float-right text-sm font-normal"></span></h2>
+      <div id="race-body"></div>
+    </div>
+
+    <div class="card mb-5">
+      <h2 class="card-title">Key Metrics — Simulated vs Actual History</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs" id="metrics-table">
+          <thead><tr class="text-left text-stone-500 border-b border-stone-200">
+            <th class="py-1 pr-3">Metric</th><th class="py-1 pr-3">Simulated</th>
+            <th class="py-1 pr-3">Actual (same year)</th><th class="py-1">Δ</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="text-[11px] text-stone-400 mt-2">Actual = real US data (FRED / HUD / CDC) for the current simulation year; series end in 2025. In The Realignment, the Actual column tracks the scripted real timeline quarter by quarter.</p>
+    </div>
+
+    <div class="card mb-5" id="market-card">
+      <h2 class="card-title">📈 Wall Street — real companies, real prices <span class="tip-dot" data-tip="mech_market"></span></h2>
+      <p class="text-[11px] text-stone-400 mb-2">Quarter-end closes, Yahoo Finance (split/dividend-adjusted). Read-only texture — the market does not feed back into your economy.</p>
+      <div id="market-rows"></div>
+      <div id="market-strip" class="overflow-hidden"></div>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-5">
+      <div class="card"><h3 class="card-title-sm">Real GDP ($bn, chained 2017)</h3><div class="chart-box"><canvas id="ch-gdp"></canvas></div></div>
+      <div class="card"><h3 class="card-title-sm">Federal Debt (% of GDP)</h3><div class="chart-box"><canvas id="ch-debt"></canvas></div></div>
+      <div class="card"><h3 class="card-title-sm">Unemployment (%)</h3><div class="chart-box"><canvas id="ch-unemp"></canvas></div></div>
+      <div class="card"><h3 class="card-title-sm">Homelessness (thousands)</h3><div class="chart-box"><canvas id="ch-homeless"></canvas></div></div>
+    </div>
+    <p class="text-[11px] text-stone-400 mt-2">Grey dashed = actual US history (annual at Q4 through 2025; in The Realignment, the scripted quarter-by-quarter track). Solid teal = your simulation. Endless mode: years roll on. Big-Cycle determinants & power score now live in <b>Network &amp; Compass</b>.</p>
+  </section>
+
+  <!-- ===================== ACTS ===================== -->
+  <section id="tab-acts" class="tab-pane hidden">
+    <div class="acts-head flex items-center justify-between mb-3">
+      <p class="text-sm text-stone-600">Acts of Congress. Each is <b>heavy</b>: an upfront PC cost plus per-turn <b>upkeep</b> — if upkeep goes unpaid the Act <span class="text-amber-700 font-semibold">stalls</span> and its effects pause.</p>
+      <span class="text-sm font-semibold text-teal-800" id="pol-pc"></span>
+    </div>
+    <div class="acts-studio-row flex items-center gap-2 mb-3">
+      <button id="btn-studio" class="btn-ghost border border-teal-600 !text-teal-700 font-semibold !text-xs">🛠️ Create your own Act</button>
+      <span class="text-[11px] text-stone-400">Turn source material into a new Act of Congress — priced by the same PC / upkeep / lag balance formula. <span class="tip-dot cursor-help" data-tip="mech_studio"></span></span>
+    </div>
+    <div class="mb-6" id="policy-grid"></div>
+    <div class="card">
+      <h2 class="card-title">National Fabric — already in force <span class="text-[11px] font-normal text-stone-400">(preloaded Acts; read-only context, not player-controlled)</span></h2>
+      <div id="preloaded-acts" class="grid md:grid-cols-2 gap-3"></div>
+    </div>
+    <div class="card" id="timeline-card">
+      <h2 class="card-title"><span data-tip="mech_research">Acts in Force — what history measured</span> <span class="text-[11px] font-normal text-stone-400">(chronological effects, enactment → 2025; each can now be permanently repealed — the function devolves to states &amp; cities <span class="tip-dot cursor-help" data-tip="mech_devolution"></span>)</span></h2>
+      <p class="text-[11px] text-stone-400 mb-3">Eight heavy Acts researched from primary sources (SSA, CMS, USDA, EPA, DOL, OMB): what each did to the budget, the metrics and the determinants — and who screams if it is stripped away. ✂ Repeal is <b>permanent</b>: the federal lines shrink, removal effects unwind over 4 quarters, and states/cities pick up part of the function.</p>
+      <div id="act-timelines" class="space-y-2"></div>
+    </div>
+    <!-- vNext: Personal Liberty & Regulated Vice Markets Act -->
+    <div class="card mt-5" id="vice-card">
+      <h2 class="card-title">Personal Liberty &amp; Regulated Vice Markets <span class="text-[10px] font-normal text-stone-400">(four modules, evidence-tiered)</span></h2>
+      <p class="text-[11px] text-stone-400 mb-3">Each vice module carries an evidence label: sourced historical, evaluated policy, authored gameplay, or modeled assumption. Portugal = decriminalization evidence only. Rhode Island = local sex-work experiment only. Gambling includes a mandatory financial-harm channel.</p>
+      <div id="vice-modules" class="grid md:grid-cols-2 gap-3"></div>
+      <div id="vice-evidence-panel" class="mt-3 hidden"></div>
+    </div>
+  </section>
+
+  <!-- ===================== BUDGET ===================== -->
+  <section id="tab-budget" class="tab-pane hidden">
+    <div class="grid lg:grid-cols-3 gap-5">
+      <div class="lg:col-span-2 card">
+        <h2 class="card-title">Federal Budget — FY2008 baseline outlays, adjustable 0–200%</h2>
+        <p class="text-[11px] text-stone-400 mb-3">Sliders cost 2 PC per 10% move. Categories with sub-departments expand into editable child lines (1 PC per 10%, min 2; ✕ a child = 5 PC and the parent's effects weaken). ✕ on the parent deletes the whole line (10 PC, big backlash — but much less if an in-force Act already covers that line's function). Net Interest is debt-driven and locked. Hover a line for its explainer.</p>
+        <div id="uncovered-banner" class="hidden mb-3 p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[12px]"></div>
+        <div id="budget-rows" class="space-y-1.5"></div>
+        <div class="mt-4 pt-3 border-t border-stone-200">
+          <h3 class="card-title-sm">New programs are enacted as Acts</h3>
+          <p class="text-[11px] text-stone-400">Green energy, universal pre-K, mental-health expansion, and rural broadband now use the Acts tab: upfront PC, upkeep, implementation lag, voter effects, metric effects, and budget consolidation. They no longer bypass those rules through an “add sector” control.</p>
+        </div>
+      </div>
+      <div class="space-y-5">
+        <div class="card">
+          <h3 class="card-title-sm">Totals (annualized)</h3>
+          <div id="budget-totals" class="text-xs space-y-1.5"></div>
+        </div>
+        <div class="card">
+          <h3 class="card-title-sm">How this works</h3>
+          <p class="text-xs text-stone-500">Category outlays scale with their multiplier (baseline ≈ 20.5% of GDP in total). Deviations carry real effects: more Income Security lifts demand and cuts homelessness; cutting Medicaid raises overdoses. Receipts reconcile the editable federal tax instruments to the 17.5%-of-GDP baseline, then add tariffs and other Act revenue. At 100%, the Tax Reform Act replaces the other federal tax instruments with VAT; linked benefit outlays do not disappear. Interest grows automatically with debt × the effective rate.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== NETWORK ===================== -->
+  <section id="tab-network" class="tab-pane hidden">
+    <div class="card mb-5">
+      <h2 class="card-title">The Big Cycle — 8 Determinants of Power
+        <span class="text-[11px] font-normal text-stone-400">(Dalio: education · innovation · competitiveness · military · trade · output · financial center · reserve currency)</span>
+      </h2>
+      <div class="grid md:grid-cols-2 gap-x-8 gap-y-2" id="det-gauges"></div>
+      <div class="mt-3 flex items-center gap-3 text-xs">
+        <span class="text-stone-500">Composite power score:</span>
+        <span id="power-score" class="font-bold text-stone-800"></span>
+        <span id="power-phase" class="badge bg-amber-700 text-white cursor-help" data-tip="phase"></span>
+        <a href="MATH_AND_LOGIC.md" class="text-teal-700 underline cursor-pointer" data-tip="formulas">All formulas ↗</a>
+      </div>
+    </div>
+    <!-- v0.5 Political Compass suite (reverse-engineered Filteries engine) -->
+    <div class="card mb-5" id="compass-card">
+      <h2 class="card-title">🧭 Political Compass <span class="text-[10px] font-normal text-stone-400">— your governing philosophy, scored on 8 axes (SIM track)</span>
+        <span class="tip-dot" data-tip="mech_compass"></span></h2>
+      <div id="compass-labels" class="flex flex-wrap gap-1.5 mb-4"></div>
+      <div class="grid lg:grid-cols-2 gap-5">
+        <div>
+          <svg id="compass-plot" viewBox="0 0 300 300" class="w-full max-w-[340px] mx-auto"></svg>
+          <p class="text-[10px] text-stone-400 text-center mt-1">x = economic (left ↔ right) · y = authority (libertarian ↑ / authoritarian ↓) · trail = last 12 quarters</p>
+        </div>
+        <div id="compass-bars"></div>
+      </div>
+      <div id="cycle-stage" class="mt-4 pt-3 border-t border-stone-200"></div>
+      <svg id="compass-flow" viewBox="0 0 760 132" class="w-full mt-3"></svg>
+      <p class="text-[10px] text-stone-400 mt-2">Flow: your Acts, budget and sectors → 8 compass axes → 4 government labels; and → the 8 Big-Cycle determinants → cycle stage + sub-cycle gauges. REG/AUT feed governance quality, which steers resource allocation. <span id="compass-caption" class="text-stone-500"></span></p>
+    </div>
+    <div class="card mb-5" id="world-card">
+      <h2 class="card-title">🌍 World Big Cycle — the great powers, 2000–2024</h2>
+      <p class="text-[11px] text-stone-400 mb-2">Composite power score S (mean of the 8 determinants, 0–100) from real-world data. Your simulated America is overlaid in emerald as you play; in The Realignment the dashed grey line is the scripted ACTUAL timeline. <b>Two scales, on purpose:</b> nations are normalized cross-country (left axis — USA 2008 sits at 58.8); your simulation runs on the game's internal calibration (right axis) — read the vertical gap between the emerald line and the teal nation line as the calibration difference between the two, not as a simulation error.</p>
+      <div class="chart-box-lg"><canvas id="ch-world"></canvas></div>
+      <p id="world-sim-note" class="text-[11px] text-stone-400 italic mt-1">Advance a quarter to trace your America onto the world chart.</p>
+      <div id="world-standings" class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-stone-600 mt-2"></div>
+      <div class="mt-4">
+        <label class="text-[11px] text-stone-500 mr-2" for="world-radar-nation">Determinants — you vs</label>
+        <select id="world-radar-nation" class="text-[12px] border border-stone-300 rounded px-1.5 py-1 bg-stone-50">
+          <option value="usa">USA</option>
+          <option value="china" selected>China</option>
+          <option value="eu">EU</option>
+          <option value="india">India</option>
+          <option value="russia">Russia</option>
+          <option value="japan">Japan</option>
+        </select>
+        <div class="chart-box-radar mt-2"><canvas id="ch-world-radar"></canvas></div>
+      </div>
+      <p class="text-[10px] text-stone-400 mt-3">Sources: World Bank WDI, IMF COFER (via the World Powers dataset, pulled 2026-11-17). Normalization: fixed anchors per determinant (see MATH_AND_LOGIC.md).</p>
+    </div>
+    <div class="card">
+      <h2 class="card-title">Causal Network — determinants (inner ring) × metrics (outer ring)</h2>
+      <p class="text-[11px] text-stone-400 mb-2">Green = positive influence, red = negative; width & flow speed ∝ strength. Node size scales with live values — watch the debt bubble grow. <b>Hover an Act option or move a budget slider</b> to preview which edges it touches (▲/▼ = predicted direction).</p>
+      <div class="overflow-x-auto"><svg id="network-svg" viewBox="0 0 860 640" class="w-full max-w-4xl mx-auto" style="min-width:560px"></svg></div>
+      <div id="network-legend" class="flex flex-wrap gap-3 text-[11px] text-stone-500 mt-2"></div>
+    </div>
+  </section>
+
+  <!-- ===================== PARTY ===================== -->
+  <section id="tab-party" class="tab-pane hidden">
+    <div class="grid lg:grid-cols-2 gap-5">
+      <div class="space-y-5">
+        <div class="card">
+          <h2 class="card-title">Your Party's Power <span id="party-nextel" class="float-right text-xs text-stone-500 font-normal"></span></h2>
+          <div id="party-seats" class="space-y-2"></div>
+          <p class="text-[11px] text-stone-400 mt-3" id="party-pc-info"></p>
+        </div>
+        <div class="card">
+          <h2 class="card-title">Voter Groups <span id="el-poll" class="float-right text-teal-800"></span></h2>
+          <div id="voter-table" class="space-y-2"></div>
+          <p class="text-[11px] text-stone-400 mt-3">Presidential outcomes follow Electoral College authority (270 EV to win), not a simple national-approval threshold. Elections follow the statutory calendar. Losing the presidency opens playable opposition while preserving party institutions, Acts, funds, metrics, and campaign history; a later victory returns the same party to power.</p>
+          <div id="election-history" class="mt-3 text-xs"></div>
+        </div>
+      </div>
+      <div class="space-y-5">
+        <div class="card" id="influence-card">
+          <h3 class="card-title-sm"><span data-tip="mech_influence">ACTUAL Track — Spend Influence</span> <span id="influ-pts" class="float-right text-indigo-800"></span></h3>
+          <p class="text-[11px] text-stone-400 mb-2">Your real caucus is tiny: these nudges barely dent the actual timeline — but they are real. Influence regenerates +5/turn (cap 25).</p>
+          <div class="grid grid-cols-2 gap-2" id="influence-actions"></div>
+        </div>
+        <div class="card"><h3 class="card-title-sm">Polling Trend (weighted approval %)</h3><div class="chart-box"><canvas id="ch-poll"></canvas></div></div>
+        <div class="card">
+          <h3 class="card-title-sm">Court a Voter Bloc <span id="camp-funds" class="float-right"></span></h3>
+          <p id="camp-status" class="text-xs text-stone-500 mb-3"></p>
+          <div class="grid grid-cols-2 gap-2" id="campaign-actions"></div>
+        </div>
+        <!-- WS-N2: dark tactics — misinformation campaigns + lobbying quid-pro-quo -->
+        <div class="card" id="misinfo-card">
+          <h3 class="card-title-sm"><span data-tip="mech_darktactics">🌀 Misinformation Campaign</span> <span id="misinfo-heat" class="float-right text-xs font-normal"></span></h3>
+          <p class="text-[11px] text-stone-400 mb-2">A coordinated fake-news blitz: instant approval and a mood bump — but every run builds <b>exposure</b>, erodes the education determinant (−0.05 each), and past a hidden threshold the network is exposed in a scandal (legitimacy and every bloc take the hit). Heat decays slowly if you lay off.</p>
+          <div class="flex flex-wrap items-center gap-2 mb-2">
+            <select id="misinfo-target" class="text-[12px] border border-stone-300 rounded px-1.5 py-1 bg-stone-50 flex-1"></select>
+            <button id="misinfo-run" class="btn-primary !text-xs !py-2 !bg-indigo-700 hover:!bg-indigo-800">Run campaign</button>
+          </div>
+          <p id="misinfo-cost" class="text-[11px] text-stone-500 mb-1"></p>
+          <div class="voter-track"><div id="misinfo-heat-fill" class="voter-fill"></div></div>
+          <p id="misinfo-heat-label" class="text-[10px] text-stone-400 mt-1"></p>
+          <div id="misinfo-history" class="mt-2 text-[11px] space-y-1"></div>
+        </div>
+        <div class="card" id="lobby-card">
+          <h3 class="card-title-sm"><span data-tip="mech_darktactics">🤝 Lobby Offers</span> <span id="lobby-corr" class="float-right text-xs font-normal"></span></h3>
+          <p class="text-[11px] text-stone-400 mb-2">Quid pro quo: cash and PC now, economic drift for the next few quarters. Each deal adds <b>+0.3 corruption</b> (hidden, /10) — past 5, legitimacy bleeds every turn and scandals hit harder. The ledger cools only while no obligations are active.</p>
+          <div id="lobby-offers" class="space-y-2"></div>
+          <div id="lobby-obligations" class="mt-2"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== REPORT ===================== -->
+  <section id="tab-report" class="tab-pane hidden">
+    <!-- v0.6 (WS-B): profile/pacing note, filled by ui.js renderReport() -->
+    <p id="report-profile-note" class="hidden text-[11px] text-stone-400 mb-2"></p>
+    <div class="flex flex-wrap gap-2 mb-4">
+      <button id="dl-csv" class="btn-primary">⬇ Download CSV (turn history)</button>
+      <button id="dl-json" class="btn-primary">⬇ Download full campaign save</button>
+      <button id="load-json" class="btn-ghost border border-stone-300" type="button">⇧ Load campaign save</button>
+      <input id="load-json-file" type="file" accept=".json,application/json" class="hidden" aria-label="Choose a PoliSim campaign save">
+      <button id="dl-share-svg" class="btn-primary">⬇ Share SVG</button>
+      <button id="dl-share-png" class="btn-primary">⬇ Share PNG</button>
+    </div>
+    <section id="research-resources" class="card mb-5" aria-labelledby="research-resources-title">
+      <h2 id="research-resources-title" class="card-title">Research, Formal Methods &amp; Next Version</h2>
+      <p class="text-xs text-stone-500 mb-3">Source-bound documents for inspecting the simulation’s methods and limits. The archived v0.8.2 manuscript is a methods-review draft, not peer reviewed or a validated forecasting claim.</p>
+      <ul class="space-y-3 text-sm">
+        <li><a class="text-teal-700 underline font-semibold" href="research/papers/2026-12-08/PoliSim-DBE-research-draft.pdf" download>↓ Research paper — PDF</a><p class="text-xs text-stone-500 mt-0.5">Methods, equations, 150-run diagnostics, replay results, and limitations; archived v0.8.2 evidence.</p></li>
+        <li><a class="text-teal-700 underline font-semibold" href="research/papers/2026-12-08/PoliSim-DBE-research-draft.md" download>↓ Research paper — Markdown</a><p class="text-xs text-stone-500 mt-0.5">Editable manuscript with citations and direct source paths.</p></li>
+        <li><a class="text-teal-700 underline font-semibold" href="formal/PROOF_ROADMAP.md" target="_blank" rel="noopener">→ Lean proof roadmap</a><p class="text-xs text-stone-500 mt-0.5">Exact accounting invariants, verification status, and the separate JavaScript-conformance work still required.</p></li>
+        <li><a class="text-teal-700 underline font-semibold" href="NEXT_VERSION_ROADMAP.md" target="_blank" rel="noopener">→ Next-version feature roadmap</a><p class="text-xs text-stone-500 mt-0.5">Accounting, sourced state data, untouched holdouts, accessibility, modding, and later backend options.</p></li>
+        <li><a class="text-teal-700 underline font-semibold" href="audits/PoliSim-DBE-v0.8.3-release-audit.md" target="_blank" rel="noopener">→ v0.8.3 release audit</a><p class="text-xs text-stone-500 mt-0.5">Repairs, observed test evidence, source identity, and unresolved empirical calibration gates.</p></li>
+        <li><a class="text-teal-700 underline font-semibold" href="observatory/index.html" target="_blank" rel="noopener">→ Research Observatory</a><p class="text-xs text-stone-500 mt-0.5">Review candidate evidence, replay diagnostics, and research status without auto-approving sources.</p></li>
+      </ul>
+    </section>
+    <div class="card mb-5">
+      <h2 class="card-title">Determinants — Game Start vs Now</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs" id="det-compare">
+          <thead><tr class="text-left text-stone-500 border-b border-stone-200">
+            <th class="py-1 pr-3">Determinant</th><th class="py-1 pr-3">Start</th><th class="py-1 pr-3">Now</th><th class="py-1">Change</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <!-- WS-C: Opposition Race section (challenge mode runs only) -->
+    <div class="card mb-5 hidden" id="race-report-card">
+      <h2 class="card-title">🏁 Opposition Race <span class="text-[10px] font-normal text-stone-400">— gap history, overtake turns, election outcomes</span></h2>
+      <div id="race-report"></div>
+    </div>
+    <!-- WS-E: Structural Repeals (legacy Acts-in-Force removal & devolution) -->
+    <div class="card mb-5 hidden" id="repeals-card">
+      <h2 class="card-title">🏚️ Structural Repeals <span class="text-[10px] font-normal text-stone-400">— legacy Acts-in-Force removed; function devolved to states &amp; cities <span class="tip-dot cursor-help" data-tip="mech_devolution"></span></span></h2>
+      <div id="repeals-report" class="space-y-1.5"></div>
+    </div>
+    <!-- WS-N2: Dark tactics ledger (misinformation campaigns + lobbying record) -->
+    <div class="card mb-5 hidden" id="dark-card">
+      <h2 class="card-title">🌀 Dark Tactics Ledger <span class="text-[10px] font-normal text-stone-400">— misinformation campaigns, scandals &amp; the lobbying record <span class="tip-dot cursor-help" data-tip="mech_darktactics"></span></span></h2>
+      <div id="dark-report" class="space-y-1.5"></div>
+    </div>
+    <div class="card mb-5 hidden" id="stmt-card">
+      <h2 class="card-title">Public Statements <span class="text-[10px] font-normal text-stone-400">— your voice on real-world events; pending ones wait in the Event Center queue (bottom-right) until you respond or the quarter turns</span></h2>
+      <div id="stmt-log" class="space-y-1.5 max-h-[16rem] overflow-y-auto pr-2"></div>
+    </div>
+    <div class="grid lg:grid-cols-2 gap-5">
+      <div class="card">
+        <h2 class="card-title">Cause → Effect Log</h2>
+        <div id="turn-log" class="space-y-3 max-h-[34rem] overflow-y-auto pr-2"></div>
+      </div>
+      <div class="card">
+        <h2 class="card-title">News & Social Log</h2>
+        <div id="news-log" class="space-y-1.5 max-h-[34rem] overflow-y-auto pr-2"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ===================== NEWS STRIP ===================== -->
+<div id="news-strip" class="bg-stone-800 border-t border-stone-700 text-stone-200 text-xs">
+  <div class="max-w-7xl mx-auto px-4 py-2 flex items-center gap-3">
+    <span class="badge bg-amber-700 text-white shrink-0">NEWS</span>
+    <div id="news-item" class="truncate flex-1">Welcome to PoliSim-DBE. Advance the quarter to generate headlines.</div>
+  </div>
+</div>
+
+<!-- vNext: Live Feed dock (bottom-right) -->
+<div id="live-feed-dock" class="hidden">
+  <div id="live-feed-panel" role="log" aria-live="polite" aria-label="Live news feed">
+    <div id="live-feed-header">
+      <span>Live Feed</span>
+      <button id="feed-pause" class="btn-ghost !text-[10px] !py-0.5 !px-2" aria-pressed="false">Pause</button>
+      <button id="feed-clear" class="btn-ghost !text-[10px] !py-0.5 !px-2">Clear</button>
+    </div>
+    <div id="live-feed-items"></div>
+  </div>
+  <button id="live-feed-chip" type="button" aria-expanded="false" aria-controls="live-feed-panel">
+    Feed <span class="badge-count" id="feed-badge">0</span>
+  </button>
+</div>
+
+<footer class="bg-stone-200 border-t border-stone-300">
+  <div class="max-w-7xl mx-auto px-4 py-3 text-[11px] text-stone-500 leading-relaxed">
+    <b>PoliSim-DBE vNext (v0.8)</b> · canonical time kernel (weekly/monthly/quarterly) · cadence-invariant macro (labor-market process, nominal debt identity, no hard clamps) · 18-determinant Big Cycle · continuous campaign 2008→2030 · 50-state layer + Electoral College · 16 legacy USA Acts with stock-decay repeal · 8-axis political compass (Filteries-style gates) + sector-ownership matrix · delayed outcomes + attribution · five-account finance (Treasury/SWF/Super PAC/campaign/influence) · Act Studio + JSON mod packs · evidence labels: Historical / Evaluated / Authored / Scenario fiction · Educational simulation — stylized model, not a forecast.
+    Data: FRED via igo_open_data (pulled 2026-09-19; GDPC1, GDP, UNRATE, GFDEGDQ188S, PAYEMS, MEHOINUSA672N, CPIAUCSL, FGRECPT/FGEXPND Q4 SAAR NIPA), HUD AHAR, CDC/NCHS NVSS, BJS, CBO, PWBM — full list & formulas in
+    <a href="MATH_AND_LOGIC.md" class="text-teal-700 underline">MATH_AND_LOGIC.md</a> ·
+    <a href="https://github.com/pjrny/PoliSim-DBE-Game" class="text-teal-700 underline" target="_blank" rel="noopener">github.com/pjrny/PoliSim-DBE-Game</a>
+  </div>
+</footer>
+
+<script src="js/news.js"></script>
+<script src="js/glossary.js"></script>
+<script src="js/acts_content.js"></script>
+<script src="js/act_timeline.js"></script>
+<script src="js/data.js"></script>
+<script src="js/scenario_2016.js"></script>
+<script src="js/realworld_events.js"></script>
+<script src="js/weekly_events.js"></script>
+<script src="js/scenario_2030.js"></script>
+<script src="js/market_data.js"></script>
+<script src="js/act_studio.js"></script>
+<script src="js/event_queue.js"></script>
+<script src="js/world_powers.js"></script>
+<script src="js/devolution.js"></script>
+<!-- vNext fiscal/finance modules (R1: E4–E6, E13–E15) -->
+<script src="js/fiscal_data.js"></script>
+<script src="js/fiscal_engine.js"></script>
+<script src="js/tax_ui.js"></script>
+<!-- vNext campaign/states/institutions modules -->
+<script src="js/det_rand.js"></script>
+<script src="js/campaign_state.js"></script>
+<script src="js/opposition.js"></script>
+<script src="js/states.js"></script>
+<script src="js/electoral_college.js"></script>
+<script src="js/candidates.js"></script>
+<script src="js/supreme_court.js"></script>
+<script src="js/ai_rival.js"></script>
+<script src="js/legacy_acts.js"></script>
+<!-- vNext: media-outcomes stream modules -->
+<script src="js/delayed_outcomes.js"></script>
+<script src="js/attribution.js"></script>
+<script src="js/media_control.js"></script>
+<script src="js/vice_act.js"></script>
+<script src="js/compass_axes.js"></script>
+<script src="js/sector_matrix.js"></script>
+<script src="js/live_feed.js"></script>
+<script src="js/share_integration.js"></script>
+<script src="js/mod_loader.js"></script>
+<script src="js/time_kernel.js"></script>
+<script src="js/macro_v1.js"></script>
+<script src="js/big_cycle.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/compass_data.js"></script>
+<script src="js/compass.js"></script>
+<script src="js/profiles.js"></script>
+<script src="js/modes.js"></script>
+<script src="js/education_sources.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/vnext_ui.js"></script>
+</body>
+</html>
